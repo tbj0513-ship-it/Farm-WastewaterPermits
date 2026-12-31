@@ -98,12 +98,38 @@ async function office(bytes,ext,add){
  }
 }
 const excluded=/審查意見|審查註記|退補通知|補正通知|補正回[覆復]|審查結果表|修正後版本|人工答案/
+const simd85=WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11))
+export const lanes85=()=>Math.min((navigator.deviceMemory||4)<=2?1:(navigator.deviceMemory||4)<=4?2:4,Math.max(1,Math.floor((navigator.hardwareConcurrency||2)/2)))
+async function worker85(langs=['chi_tra','eng']){
+ const make=k=>Tesseract.createWorker(langs,1,{workerPath:url('worker.min.js'),corePath:url(k),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
+ if(simd85)try{return await make('../tesseract-core-simd-lstm.js')}catch{}
+ return make('tesseract-core-lstm.js')
+}
+// Store only the last run, in this tab. Never persist applicant data.
+let last85=new Map()
+const reused85=new WeakSet()
+const key85=(doc,index,mode)=>[doc.hash,doc.ext,index===0?'main':'attachment',mode,Boolean(model&&anchors)].join('/')
+export async function read85(files,mode,status,reuse){
+ if(!reuse)last85.clear()
+ const docs=await extract(files,mode,status)
+ await enrich(docs,files,status)
+ await confirmDigits(docs,files,status)
+ const next=new Map()
+ let count=0
+ for(const [i,d] of docs.entries()){
+  if(reused85.has(d))count++
+  if(!reuse||!d.hash||!d.pages.length||d.notes.some(s=>/隔離|失敗|無法|沒有可讀/.test(s))||d.pages.some(p=>p.visualError||p.numberFailed))continue
+  next.set(key85(d,i,mode),structuredClone(d))
+ }
+ last85=next
+ return {docs,count}
+}
+
 export async function extract(files,mode,status){
- let worker
- async function scan(canvas){
-  worker??=await Tesseract.createWorker(['chi_tra','eng'],1,{workerPath:url('worker.min.js'),corePath:url('tesseract-core-lstm.js'),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
-  const {data}=await worker.recognize(canvas)
-  return data
+ const workers=[], count=lanes85()
+ async function scan(canvas,lane=0){
+  const worker=workers[lane]??=await worker85()
+  return (await worker.recognize(canvas)).data
  }
  const docs=[]
  try{
@@ -115,6 +141,14 @@ export async function extract(files,mode,status){
   if(excluded.test(f.name)){note('疑含人工意見，已隔離，請另送原始附件');continue}
   const bytes=new Uint8Array(await f.arrayBuffer())
   doc.hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('')
+  const prior=last85.get(key85(doc,i,mode))
+  if(prior){
+   Object.assign(doc,structuredClone(prior),{id})
+   for(const page of doc.pages)page.ref=id+page.ref.slice(3)
+   reused85.add(doc)
+   status(id+'　內容未變更，沿用 '+doc.pages.length+' 頁辨識資料')
+   continue
+  }
   function add(raw,label,ocr){
    const text=raw.normalize('NFKC').replace(/[ \t\u3000]/g,'').trim()
    const weak=text.length<8||/�{2,}/.test(text)||ocr?.confidence<60
@@ -128,9 +162,13 @@ export async function extract(files,mode,status){
     try{
      const d=await task.promise
      if(d.numPages>150)note('僅讀取前 150 頁')
-     for(let j=1;j<=Math.min(150,d.numPages);j++){
+     const total=Math.min(150,d.numPages),start=performance.now()
+     let next=1,done=0
+     async function laneRun(lane){
+     while(next<=total){
+      const j=next++
       const label='第'+j+'頁'
-      status(id+'　'+label+' / '+d.numPages)
+      if(j===1)status(id+'　讀取 PDF 共 '+total+' 頁，最多 '+Math.min(count,total)+' 頁並行')
       try{
        const page=await d.getPage(j)
        const content=await page.getTextContent()
@@ -140,13 +178,19 @@ export async function extract(files,mode,status){
         const canvas=document.createElement('canvas'),base=page.getViewport({scale:1})
         const viewport=page.getViewport({scale:2000/Math.max(base.width,base.height)})
         canvas.width=viewport.width;canvas.height=viewport.height
-        try{await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;ocr=await scan(canvas)}
+        try{await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;ocr=await scan(canvas,lane)}
         catch{note(label+' OCR 失敗')}
         canvas.width=0
        }
        add(raw+'\n'+(ocr?.text||''),label,ocr);page.cleanup()
       }catch{note(label+' 無法讀取')}
-     }
+      done++
+      const sec=(performance.now()-start)/1000
+      status(id+'　已完成 '+done+' / '+total+' 頁（'+Math.floor(done*100/total)+'%）'+(done>=count&&done<total?'，本檔估計還需 '+Math.ceil(sec/done*(total-done))+' 秒':''))
+     }}
+     await Promise.all(Array.from({length:Math.min(total,count)},(_,lane)=>laneRun(lane)))
+     const order=x=>Number(x.match(/第(\d+)頁/)?.[1]||0)
+     doc.pages.sort((a,b)=>order(a.ref)-order(b.ref));doc.notes.sort((a,b)=>order(a)-order(b))
     }finally{await task.destroy()}
    }else if(/^(png|webp|jpe?g)$/.test(ext)){
     const img=await createImageBitmap(f),canvas=document.createElement('canvas'),scale=Math.min(2,2200/Math.max(img.width,img.height))
@@ -162,9 +206,9 @@ export async function extract(files,mode,status){
   if(!doc.pages.length)note('沒有可讀內容')
   if(doc.pages.some(p=>excluded.test(p.text))){doc.pages=[];note('混有審查資料，整份隔離，請拆分原件')}
  }
- }finally{if(worker)await worker.terminate()}
+ }finally{await Promise.allSettled(workers.map(w=>w.terminate()))}
  status('中文語意分類及附件交叉核對中…')
- if(model&&anchors)try{await classify(docs.flatMap(d=>d.pages))}catch{docs[0]?.notes.push('語意分類失敗，請按文字複核')}
+ if(model&&anchors)try{await classify(docs.filter(d=>!reused85.has(d)).flatMap(d=>d.pages))}catch{docs[0]?.notes.push('語意分類失敗，請按文字複核')}
  return docs
 }
 
@@ -223,7 +267,7 @@ export async function enrich(docs,files,status,skipNumber=false){
    const s=page.text.normalize('NFKC').replace(/\s/g,'')
    if(!/沼液|施灌|肥分|公噸經/.test(s)||!/核定|審查通過|施灌量|公噸經/.test(s)||/每年\d{1,4}(\.\d+)?公噸/.test(s))return
    try{
-    ocr2??=await Tesseract.createWorker(['chi_tra','eng'],1,{workerPath:url('worker.min.js'),corePath:url('tesseract-core-lstm.js'),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
+    ocr2??=await worker85()
     const crops=[[.08,.31,.88,.63],[.13,.51,.76,.30]]
     for(const [x,y,w,h] of crops){
      let c=document.createElement('canvas');c.width=Math.round(canvas.width*w);c.height=Math.round(canvas.height*h)
@@ -241,7 +285,7 @@ export async function enrich(docs,files,status,skipNumber=false){
  try{
  for(let i=1;i<docs.length;i++){
   let doc=docs[i],file=files[i]
-  if(!doc.pages.length||!file)continue
+  if(reused85.has(doc)||!doc.pages.length||!file)continue
   let pdfdoc
   try{
    if(doc.ext==='pdf')pdfdoc=await pdf.getDocument({data:new Uint8Array(await file.arrayBuffer()),CMapReaderFactory:MapReader,isEvalSupported:false,useWorkerFetch:false,standardFontDataUrl:url('standard_fonts/'),wasmUrl:url('wasm/'),maxImageSize:40000000}).promise
@@ -292,7 +336,7 @@ export async function confirmDigits(docs,files,status){
  try{
  for(let i=1;i<docs.length;i++){
   const file=files[i],doc=docs[i]
-  if(!file||doc.ext!=='pdf')continue
+  if(reused85.has(doc)||!file||doc.ext!=='pdf')continue
   for(const page of doc.pages){
    const text=page.text.normalize('NFKC').replace(/\s/g,'')
    const h=page.checks?.flatMap(x=>x.candidates)||[]
@@ -303,7 +347,7 @@ export async function confirmDigits(docs,files,status){
     status('核定函數字複讀 '+page.ref)
     d=await pdf.getDocument({data:new Uint8Array(await file.arrayBuffer()),CMapReaderFactory:MapReader,isEvalSupported:false,useWorkerFetch:false,standardFontDataUrl:url('standard_fonts/'),wasmUrl:url('wasm/'),maxImageSize:40000000}).promise
     const pg=await d.getPage(+page.ref.match(/第(\d+)頁/)[1])
-    worker??=await Tesseract.createWorker(['chi_tra','eng'],1,{workerPath:url('worker.min.js'),corePath:url('tesseract-core-lstm.js'),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
+    worker??=await worker85()
     page.checks??=[]
     for(const [left,top,width,height,max] of [[.13,.51,.77,.32,2800],[.06,.58,.87,.24,2400],[.12,.53,.8,.28,2750]]){
      const u=pg.getViewport({scale:1}),v=pg.getViewport({scale:max/Math.max(u.width,u.height)})
@@ -385,7 +429,7 @@ export async function detail7(file,t){
  await preview(file,t.no,c)
  const W=c.width,H=c.height
  if(t.type==='plan'){
-  const worker=await Tesseract.createWorker(['chi_tra'],1,{workerPath:url('worker.min.js'),corePath:url('tesseract-core-lstm.js'),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
+  const worker=await worker85(['chi_tra'])
   try{
    await worker.setParameters({tessedit_pageseg_mode:'11'})
    const {data}=await worker.recognize(c,{}, {text:true,blocks:true})
