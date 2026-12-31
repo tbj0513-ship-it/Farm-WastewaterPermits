@@ -102,7 +102,7 @@ const simd85=WebAssembly.validate(Uint8Array.of(0,97,115,109,1,0,0,0,1,5,1,96,0,
 export const lanes85=()=>Math.min((navigator.deviceMemory||4)<=2?1:(navigator.deviceMemory||4)<=4?2:4,Math.max(1,Math.floor((navigator.hardwareConcurrency||2)/2)))
 async function worker85(langs=['chi_tra','eng']){
  const make=k=>Tesseract.createWorker(langs,1,{workerPath:url('worker.min.js'),corePath:url(k),langPath:url(''),workerBlobURL:false,cacheMethod:'none',gzip:true,errorHandler:()=>{}})
- if(simd85)try{return await make('../tesseract-core-simd-lstm.js')}catch{}
+ if(simd85)try{return await make('tesseract-core-simd-lstm.js')}catch{}
  return make('tesseract-core-lstm.js')
 }
 // Store only the last run, in this tab. Never persist applicant data.
